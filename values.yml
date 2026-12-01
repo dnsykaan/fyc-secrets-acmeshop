@@ -1,0 +1,53 @@
+# Valeurs Helm du chart hashicorp/vault utilisées dans le lab
+# helm upgrade --install vault hashicorp/vault -n vault -f values.yml
+global:
+  tlsDisable: false
+
+injector:
+  enabled: true
+  affinity: ""
+  nodeSelector:
+    kubernetes.io/hostname: srv-worker
+
+server:
+  nodeSelector:
+    kubernetes.io/hostname: srv-worker
+
+  # Expose Vault hors du cluster (port 8200 sur les noeuds, via ServiceLB de k3s)
+  service:
+    type: LoadBalancer
+
+  volumes:
+    - name: vault-tls
+      secret:
+        secretName: vault-tls
+  volumeMounts:
+    - name: vault-tls
+      mountPath: /vault/userconfig/vault-tls
+      readOnly: true
+
+  extraEnvironmentVars:
+    VAULT_CACERT: /vault/userconfig/vault-tls/ca.crt
+
+  standalone:
+    enabled: true
+    config: |
+      ui = true
+      listener "tcp" {
+        tls_disable     = 0
+        address         = "[::]:8200"
+        cluster_address = "[::]:8201"
+        tls_cert_file   = "/vault/userconfig/vault-tls/tls.crt"
+        tls_key_file    = "/vault/userconfig/vault-tls/tls.key"
+      }
+      storage "raft" {
+        path = "/vault/data"
+      }
+
+  dataStorage:
+    enabled: true
+    size: 2Gi
+    storageClass: local-path
+
+ui:
+  enabled: true

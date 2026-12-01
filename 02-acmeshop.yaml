@@ -1,0 +1,236 @@
+# AcmeShop - application web (Flask) + Service NodePort 30080
+# Le code est fourni via ConfigMap : pas d'image à builder tant que le pipeline n'existe pas.
+# Navigateur -> pages HTML ; curl ou ?format=json -> JSON
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: acmeshop-code
+  namespace: app
+data:
+  app.py: |
+    import os
+    import psycopg
+    from flask import Flask, jsonify, request, render_template_string
+
+    VAULT_FILE = "/vault/secrets/db.env"   # utilisé à partir de S5.2 (Vault Agent Injector)
+
+    def db_config():
+        """Lit les credentials : fichier Vault s'il existe, sinon variables d'environnement."""
+        cfg = {
+            "host": os.getenv("DB_HOST", "postgres"),
+            "dbname": os.getenv("DB_NAME", "acmeshop"),
+            "user": os.getenv("DB_USER"),
+            "password": os.getenv("DB_PASSWORD"),
+        }
+        source = "env (Secret Kubernetes)"
+        if os.path.exists(VAULT_FILE):
+            with open(VAULT_FILE) as f:
+                for line in f:
+                    if "=" in line:
+                        k, v = line.strip().split("=", 1)
+                        if k == "DB_USER":
+                            cfg["user"] = v
+                        elif k == "DB_PASSWORD":
+                            cfg["password"] = v
+            source = "fichier Vault"
+        return cfg, source
+
+    def connect():
+        cfg, _ = db_config()
+        return psycopg.connect(**cfg, connect_timeout=5)
+
+    def init_db():
+        with connect() as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS products (
+                              id SERIAL PRIMARY KEY,
+                              name TEXT NOT NULL,
+                              price NUMERIC(8,2) NOT NULL)""")
+            if conn.execute("SELECT count(*) FROM products").fetchone()[0] == 0:
+                conn.execute("""INSERT INTO products (name, price) VALUES
+                                ('Clavier mécanique', 89.90),
+                                ('Souris sans fil', 29.90),
+                                ('Écran 27 pouces', 249.00)""")
+
+    def wants_json():
+        # navigateur -> HTML ; curl (Accept: */*) ou ?format=json -> JSON
+        if request.args.get("format") == "json":
+            return True
+        best = request.accept_mimetypes.best_match(["application/json", "text/html"])
+        return best == "application/json"
+
+    app = Flask(__name__)
+    app.json.ensure_ascii = False
+
+    BASE = """<!doctype html>
+    <html lang="fr"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AcmeShop - {{ title }}</title>
+    <style>
+      :root { --navy:#0B2545; --accent:#F2A541; --bg:#F4F6FA; --ok:#1E7B4D; --ko:#B42318; --muted:#5B6472; }
+      * { box-sizing:border-box; }
+      body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:#1A1F2B; }
+      header { background:var(--navy); color:#fff; padding:18px 32px; display:flex; align-items:center; justify-content:space-between; }
+      header .logo { font-size:22px; font-weight:700; letter-spacing:.5px; }
+      header .logo span { color:var(--accent); }
+      nav a { color:#fff; text-decoration:none; margin-left:24px; opacity:.85; }
+      nav a:hover, nav a.active { opacity:1; border-bottom:2px solid var(--accent); }
+      main { max-width:960px; margin:40px auto; padding:0 24px; }
+      h1 { color:var(--navy); margin:0 0 8px; }
+      .sub { color:var(--muted); margin:0 0 32px; }
+      .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:20px; }
+      .card { background:#fff; border-radius:12px; padding:24px; box-shadow:0 1px 3px rgba(11,37,69,.08); }
+      .card .name { font-size:18px; font-weight:600; margin-bottom:12px; }
+      .card .price { font-size:24px; font-weight:700; color:var(--navy); }
+      .card button { margin-top:16px; width:100%; padding:10px; border:0; border-radius:8px; background:var(--accent); color:var(--navy); font-weight:600; cursor:pointer; }
+      .status { display:inline-flex; align-items:center; gap:10px; font-size:20px; font-weight:700; padding:10px 18px; border-radius:999px; }
+      .status.ok { background:#E3F4EA; color:var(--ok); }
+      .status.ko { background:#FDECEA; color:var(--ko); }
+      .dot { width:12px; height:12px; border-radius:50%; background:currentColor; }
+      table { width:100%; border-collapse:collapse; margin-top:24px; }
+      td { padding:14px 0; border-bottom:1px solid #E6EAF0; }
+      td:first-child { color:var(--muted); width:40%; }
+      code { font-family:Consolas,Menlo,monospace; background:var(--bg); padding:3px 8px; border-radius:6px; }
+      .badge { padding:4px 10px; border-radius:6px; font-weight:600; font-size:14px; }
+      .badge.k8s { background:#FFF4E0; color:#8A5A00; }
+      .badge.vault { background:#E3F4EA; color:var(--ok); }
+      .note { margin-top:24px; font-size:14px; color:var(--muted); }
+      footer { text-align:center; color:var(--muted); font-size:13px; margin:48px 0 24px; }
+    </style></head>
+    <body>
+    <header>
+      <div class="logo">Acme<span>Shop</span></div>
+      <nav><a href="/" class="{{ 'active' if page=='shop' }}">Boutique</a><a href="/health" class="{{ 'active' if page=='health' }}">État du service</a></nav>
+    </header>
+    <main>{{ body|safe }}</main>
+    <footer>Projet FYC - Gestion des secrets · application de démonstration</footer>
+    </body></html>"""
+
+    SHOP = """<h1>Nos produits</h1>
+    <p class="sub">Catalogue lu en direct dans la base PostgreSQL.</p>
+    <div class="grid">
+    {% for p in products %}
+      <div class="card"><div class="name">{{ p.name }}</div>
+      <div class="price">{{ "%.2f"|format(p.price) }} CHF</div>
+      <button type="button">Ajouter au panier</button></div>
+    {% endfor %}
+    </div>"""
+
+    HEALTH = """<h1>État du service</h1>
+    <p class="sub">Connexion de l'application à sa base de données.</p>
+    <div class="card">
+      {% if ok %}<span class="status ok"><span class="dot"></span>Service opérationnel</span>
+      {% else %}<span class="status ko"><span class="dot"></span>Base de données injoignable</span>{% endif %}
+      <table>
+        <tr><td>Base de données</td><td><code>{{ host }}/{{ dbname }}</code></td></tr>
+        <tr><td>Utilisateur de la base</td><td><code>{{ user }}</code></td></tr>
+        <tr><td>Source des identifiants</td><td>
+          {% if 'Vault' in cred_source %}<span class="badge vault">{{ cred_source }}</span>
+          {% else %}<span class="badge k8s">{{ cred_source }}</span>{% endif %}</td></tr>
+        <tr><td>Mot de passe</td><td><code>••••••••</code> (jamais affiché)</td></tr>
+      </table>
+      {% if not ok %}<p class="note">Erreur : {{ error }}</p>{% endif %}
+      <p class="note">Version JSON : <code>/health?format=json</code></p>
+    </div>"""
+
+    def page(title, name, tpl, **ctx):
+        body = render_template_string(tpl, **ctx)
+        return render_template_string(BASE, title=title, page=name, body=body)
+
+    @app.get("/")
+    def index():
+        with connect() as conn:
+            rows = conn.execute("SELECT id, name, price FROM products ORDER BY id").fetchall()
+        products = [{"id": r[0], "name": r[1], "price": float(r[2])} for r in rows]
+        if wants_json():
+            return jsonify(shop="AcmeShop", products=products)
+        return page("Boutique", "shop", SHOP, products=products)
+
+    @app.get("/health")
+    def health():
+        cfg, source = db_config()
+        ok, error = True, None
+        try:
+            with connect() as conn:
+                conn.execute("SELECT 1")
+        except Exception as e:
+            ok, error = False, type(e).__name__
+        # On affiche l'utilisateur DB (pas le mot de passe) : utile pour voir les credentials dynamiques en S4.3
+        if wants_json():
+            return jsonify(status="ok" if ok else "error", db_user=cfg["user"],
+                           credentials_source=source), (200 if ok else 503)
+        return page("État du service", "health", HEALTH, ok=ok, error=error, cred_source=source,
+                    user=cfg["user"], host=cfg["host"], dbname=cfg["dbname"]), (200 if ok else 503)
+
+    if __name__ == "__main__":
+        init_db()
+        app.run(host="0.0.0.0", port=8080)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acmeshop
+  namespace: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: acmeshop
+  template:
+    metadata:
+      labels:
+        app: acmeshop
+    spec:
+      serviceAccountName: projetfyc-app
+      nodeSelector:
+        kubernetes.io/hostname: srv-worker
+      containers:
+      - name: acmeshop
+        image: python:3.12-slim
+        command:
+        - sh
+        - -c
+        - pip install --no-cache-dir -q flask 'psycopg[binary]' && python /app/app.py
+        ports:
+        - containerPort: 8080
+        env:
+        - name: DB_HOST
+          value: postgres
+        - name: DB_NAME
+          value: acmeshop
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: acmeshop-db
+              key: username
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: acmeshop-db
+              key: password
+        volumeMounts:
+        - name: code
+          mountPath: /app
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 20
+          periodSeconds: 10
+      volumes:
+      - name: code
+        configMap:
+          name: acmeshop-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: acmeshop
+  namespace: app
+spec:
+  type: NodePort
+  selector:
+    app: acmeshop
+  ports:
+  - port: 80
+    targetPort: 8080
+    nodePort: 30080

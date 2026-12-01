@@ -1,0 +1,53 @@
+stages:
+  - scan
+  - build
+  - deploy
+
+# 1) Détection de secrets en clair dans tout l'historique Git.
+#    Si un secret est trouvé, le job échoue et le pipeline s'arrête avant build et deploy.
+secret-scan:
+  stage: scan
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  tags:
+    - docker
+  variables:
+    GIT_DEPTH: 0            # historique complet : un secret supprimé reste dans Git
+  script:
+    - gitleaks detect --source . --redact --verbose --report-format json --report-path gitleaks-report.json
+  artifacts:
+    when: always
+    paths:
+      - gitleaks-report.json
+    expire_in: 1 week
+
+# 2) Construction et publication de l'image
+build-image:
+  stage: build
+  image: docker:cli
+  tags:
+    - docker
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build --provenance=false --sbom=false -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" -t "$CI_REGISTRY_IMAGE:latest" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
+
+# 3) Déploiement sur k3s (branche main uniquement)
+deploy-app:
+  stage: deploy
+  image: alpine:latest
+  tags:
+    - docker
+  script:
+    - apk add --no-cache kubectl gettext
+    - kubectl version --client
+    - kubectl config set-cluster k3s --server="$K8S_API_URL" --certificate-authority="$K8S_CA"
+    - kubectl config set-credentials gitlab-deployer --token="$K8S_TOKEN"
+    - kubectl config set-context ci --cluster=k3s --user=gitlab-deployer --namespace=app
+    - kubectl config use-context ci
+    - envsubst '$CI_REGISTRY_IMAGE $CI_COMMIT_SHORT_SHA' < k3s/deployment.yaml | kubectl apply -f -
+    - kubectl rollout status deployment/projetfyc-app --timeout=120s
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'

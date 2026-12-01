@@ -1,0 +1,9 @@
+# Jamais de secrets dans le dépôt
+*.env
+.env*
+*secret*.yaml
+*.key
+*.pem
+ca.crt
+unseal*
+root-token*
