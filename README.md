@@ -1,6 +1,6 @@
 # Gestion des secrets : du pipeline GitLab au cluster Kubernetes
 
-Dépôt du lab du cours FYC (Mastère 2 Cybersécurité, ESGI Lyon).
+Dépôt du lab du cours FYC (Master 2 Cybersécurité, ESGI Lyon).
 Équipe : Kaan DINCSOY, Anthony RAMBAUD, Guillaume BAUSSART.
 
 Fil rouge : **AcmeShop**, une petite boutique (Flask + PostgreSQL 16) déployée sur k3s,
